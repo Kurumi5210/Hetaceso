@@ -1,83 +1,27 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Four-GPU FlexGPT example: stage 0 uses DP=2 with a [1,3] split; stage 1 uses TP=2.
+set -euo pipefail
+
+example_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+runtime_dir=$(cd -- "$example_dir/../../../.." && pwd -P)
+run_dir=${RUN_DIR:-"$PWD/flexgpt-run"}
+mkdir -p "$run_dir/logs/csv" "$run_dir/nccl"
+cd "$run_dir"
 
 export CUDA_DEVICE_MAX_CONNECTIONS=1
-export DEBUG_COMMUNICATE=1
-export DEBUG_PARALLEL_STATES=1
-
-GPUS_PER_NODE=4
-# Change for multinode config
-MASTER_ADDR=localhost
-MASTER_PORT=6000
-NNODES=1
-NODE_RANK=0
-WORLD_SIZE=$(($GPUS_PER_NODE*$NNODES))
-
-# fixed Model related configuration here, pls not overlap with json config
-HIDDEN_SIZE=1024
-NUM_ATTENTION_HEADS=16
-SEQ_LENGTH=1024
-MAX_POSITION_EMBEDDINGS=$SEQ_LENGTH
-MICRO_BATCH_SIZE=4
-GLOBAL_BATCH_SIZE=16
-
-
-VOCAB_FILE=../../../../vocabs/gpt2-vocab.json
-MERGE_FILE=../../../../vocabs/gpt2-merges.txt
-
-
-DISTRIBUTED_ARGS="
-    --nproc_per_node $GPUS_PER_NODE \
-    --nnodes $NNODES \
-    --node_rank $NODE_RANK \
-    --master_addr $MASTER_ADDR \
-    --master_port $MASTER_PORT
-"
-
-DATA_ARGS="
-    --vocab-file $VOCAB_FILE \
-    --merge-file $MERGE_FILE \
-    --mock-data \
-"
-
-# Model related configuration here, pls not overlap with json config
-GPT_ARGS="
-    --no-async-tensor-model-parallel-allreduce \
-    --hidden-size $HIDDEN_SIZE \
-    --num-attention-heads $NUM_ATTENTION_HEADS \
-    --seq-length $SEQ_LENGTH \
-    --max-position-embeddings $MAX_POSITION_EMBEDDINGS \
-    --micro-batch-size $MICRO_BATCH_SIZE \
-    --global-batch-size $GLOBAL_BATCH_SIZE \
-    --lr 0.00015 \
-    --train-iters 5 \
-    --lr-decay-iters 320000 \
-    --lr-decay-style cosine \
-    --min-lr 1.0e-5 \
-    --weight-decay 1e-2 \
-    --lr-warmup-fraction .01 \
-    --clip-grad 1.0 \
-    --fp16 \
-    --tokenizer-type GPT2BPETokenizer \
-    --use-mcore-models \
-    --transformer-impl transformer_engine \
-    --no-scatter-gather-tensors-in-pipeline \
-"
-
-FLEX_ARGS="
-    --flexpipe-config ./test_pretrain.json \
-    --log-path ./logs \
-"
-
-mkdir -p logs
-mkdir -p logs/csv
-
-# export USE_FUSED_ATTN=1 && \
-export USE_FLASH_ATTN=1 && \
-export NVTE_BATCH_MHA_P2P_COMM=1 && \
-export TIMERS_LOG_LEVEL=0 && \
-torchrun $DISTRIBUTED_ARGS \
-    pretrain_gpt.py \
-    $GPT_ARGS \
-    $FLEX_ARGS \
-    $DATA_ARGS \
-    --distributed-backend nccl \
+export PYTHONPATH="$runtime_dir${PYTHONPATH:+:$PYTHONPATH}"
+exec torchrun --nnodes=1 --node-rank=0 --nproc-per-node=4 \
+    --master-addr=127.0.0.1 --master-port="${MASTER_PORT:-6000}" \
+    "$example_dir/pretrain_gpt.py" \
+    --nproc-per-node 4 --nnodes 1 --preset-ranks 0 1 2 3 \
+    --flexpipe-config "$example_dir/test_pretrain.json" \
+    --num-layers 2 --hidden-size 1024 --num-attention-heads 16 \
+    --seq-length 1024 --max-position-embeddings 1024 \
+    --micro-batch-size 4 --global-batch-size 16 --train-iters 5 \
+    --lr 0.00015 --min-lr 1e-5 --lr-decay-style cosine --weight-decay 0.01 \
+    --clip-grad 1.0 --bf16 --use-mcore-models --transformer-impl transformer_engine \
+    --no-async-tensor-model-parallel-allreduce --no-scatter-gather-tensors-in-pipeline \
+    --no-gradient-accumulation-fusion --distributed-backend nccl \
+    --mock-data --tokenizer-type GPT2BPETokenizer \
+    --vocab-file "$runtime_dir/vocabs/gpt2-vocab.json" --merge-file "$runtime_dir/vocabs/gpt2-merges.txt" \
+    --eval-iters 0 --log-interval 1 --log-path "$PWD/logs/" "$@"

@@ -3,13 +3,12 @@ from logging import getLogger
 from typing import Callable, Dict, List, Optional
 
 import torch
-from apex.optimizers import FusedAdam as Adam
-from apex.optimizers import FusedSGD as SGD
 
 from megatron.core import mpu
 
 from ..distributed import ParamAndGradBuffer
 from ..transformer.module import MegatronModule
+from ._backends import Adam, SGD
 from .distrib_optimizer import DistributedOptimizer
 from .grad_scaler import ConstantGradScaler, DynamicGradScaler
 from .optimizer import (
@@ -172,6 +171,11 @@ def _get_megatron_optimizer_based_on_param_groups(
     Returns:
         Instance of MegatronOptimizer.
     """
+    if config.use_distributed_optimizer and Adam is torch.optim.AdamW:
+        raise NotImplementedError(
+            "FlexPipe's distributed optimizer requires Apex or Transformer Engine FusedAdam. "
+            "Use ordinary AdamW for the torch backend."
+        )
     if config.optimizer == 'adam':
         optimizer = Adam(
             param_groups,
@@ -185,6 +189,8 @@ def _get_megatron_optimizer_based_on_param_groups(
             for group in opt.param_groups:
                 for p in group['params']:
                     if len(opt.state[p]) == 0:
+                        if isinstance(opt, torch.optim.AdamW):
+                            opt.state[p]['step'] = torch.tensor(0.0)
                         opt.state[p]['exp_avg'] = torch.zeros_like(p.data)
                         opt.state[p]['exp_avg_sq'] = torch.zeros_like(p.data)
 

@@ -7,7 +7,7 @@ import types
 from dataclasses import dataclass
 from importlib.metadata import version
 
-from pkg_resources import packaging
+from packaging.version import Version
 
 from megatron.core.transformer import TransformerConfig
 
@@ -66,8 +66,8 @@ class RetroConfig(TransformerConfig):
         super().__post_init__()
 
         # Validate Transformer Engine version.
-        te_version = packaging.version.Version(version("transformer-engine"))
-        if te_version >= packaging.version.Version("1.3"):
+        te_version = Version(version("transformer-engine"))
+        if te_version >= Version("1.3"):
             try:
                 assert os.getenv("NVTE_FLASH_ATTN") == "0"
                 assert os.getenv("NVTE_FUSED_ATTN") == "0"

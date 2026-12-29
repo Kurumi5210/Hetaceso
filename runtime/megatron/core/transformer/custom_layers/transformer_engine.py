@@ -5,19 +5,17 @@ import os
 from importlib.metadata import version
 from typing import Callable
 
+import packaging.version
 import torch
 import transformer_engine as te
-from pkg_resources import packaging
 from torch import Tensor
 
 from megatron.core import ModelParallelConfig
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.parallel_state import (
     get_context_parallel_global_ranks,
-    get_context_parallel_group,
     get_ulysses_context_parallel_global_ranks,
     get_ulysses_context_parallel_group,
-    get_ring_context_parallel_global_ranks,
     get_ring_context_parallel_group,
     get_tensor_model_parallel_group,
 )
@@ -420,19 +418,23 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
         if _te_version > packaging.version.Version("0.12.0"):
             self.te_forward_mask_type = True
 
-        # Only Transformer-Engine version >= 1.0.0 supports context parallelism
+        # Configure CP from the local stage's ranks: different stages may
+        # use different degrees of context parallelism.
         if _te_version >= packaging.version.Version("1.0.0"):
-            # extra_kwargs["cp_group"] = get_context_parallel_group(check_initialized=False)
-            if len(get_ulysses_context_parallel_global_ranks(check_initialized=False)) == 1:
-                extra_kwargs["cp_group"] = get_ring_context_parallel_group(check_initialized=False)
-                extra_kwargs["cp_global_ranks"] = get_context_parallel_global_ranks(check_initialized=False)
-                extra_kwargs["cp_comm_type"] = "p2p"
-            else:
-                extra_kwargs["cp_group"] = [get_ulysses_context_parallel_group(check_initialized=False), get_ring_context_parallel_group(check_initialized=False)]
-                extra_kwargs["cp_global_ranks"] = get_context_parallel_global_ranks(check_initialized=False)
-                extra_kwargs["cp_comm_type"] = "a2a+p2p"
-            
-            extra_kwargs["cp_stream"] = torch.cuda.Stream()
+            cp_ranks = get_context_parallel_global_ranks(check_initialized=False)
+            if len(cp_ranks) > 1:
+                extra_kwargs["cp_global_ranks"] = cp_ranks
+                extra_kwargs["cp_stream"] = torch.cuda.Stream()
+                ring_group = get_ring_context_parallel_group(check_initialized=False)
+                if len(get_ulysses_context_parallel_global_ranks(check_initialized=False)) == 1:
+                    extra_kwargs["cp_group"] = ring_group
+                    extra_kwargs["cp_comm_type"] = "p2p"
+                else:
+                    extra_kwargs["cp_group"] = [
+                        get_ulysses_context_parallel_group(check_initialized=False),
+                        ring_group,
+                    ]
+                    extra_kwargs["cp_comm_type"] = "a2a+p2p"
         else:
             assert (
                 self.config.context_parallel_size == 1

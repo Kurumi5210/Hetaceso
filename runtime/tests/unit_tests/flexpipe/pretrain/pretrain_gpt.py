@@ -1,10 +1,11 @@
-import sys
-sys.path.append("../../../../../runtime/")
-
 # Copyright (c) 2023, NVIDIA CORPORATION.  All rights reserved.
 """Pretrain GPT."""
 
 import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 import torch
 from functools import partial
 from typing import Union
@@ -14,6 +15,7 @@ from megatron.training import get_timers
 from megatron.training import get_tokenizer
 from megatron.core import mpu
 from megatron.core.enums import ModelType
+from megatron.core.utils import get_model_config
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig
 from megatron.core.datasets.gpt_dataset import MockGPTDataset, GPTDataset
@@ -58,6 +60,10 @@ def model_provider(pre_process=True, post_process=True) -> Union[GPTModel, megat
         config = core_transformer_config_from_args(args)
 
     if args.use_mcore_models:
+        # All stages must use the same DP reduction convention, even when their DP sizes differ.
+        config.token_weighted_dp = args.context_parallel_size == 1 and all(
+            size == 1 for size in args.context_parallel_size_of_each_stage
+        )
         if args.spec is not None:
             transformer_layer_spec = import_module(args.spec)
         else:
@@ -102,7 +108,7 @@ def get_batch(data_iterator):
 
     return batch.values()
 
-def loss_func(loss_mask: torch.Tensor, output_tensor: torch.Tensor):
+def loss_func(loss_mask: torch.Tensor, output_tensor: torch.Tensor, *, token_weighted_dp=False):
     """Loss function.
 
     Args:
@@ -113,12 +119,21 @@ def loss_func(loss_mask: torch.Tensor, output_tensor: torch.Tensor):
 
     losses = output_tensor['output'].float()
     loss_mask = loss_mask.view(-1).float()
-    if args.context_parallel_size > 1:
-        loss = torch.cat([torch.sum(losses.view(-1) * loss_mask).view(1), loss_mask.sum().view(1)])
+    local_sum = torch.sum(losses.reshape(-1) * loss_mask)
+    local_count = loss_mask.sum()
+    if token_weighted_dp:
+        # Only the local numerator participates in autograd. DDP sums the resulting grads.
+        totals = torch.stack((local_sum.detach(), local_count.detach()))
+        torch.distributed.all_reduce(totals, group=mpu.get_data_parallel_group())
+        denominator = totals[1].clamp_min(1)
+        loss = local_sum / denominator
+        reported_loss = totals[0] / denominator
+    elif args.context_parallel_size > 1:
+        loss = torch.stack((local_sum, local_count))
         torch.distributed.all_reduce(loss, group=mpu.get_context_parallel_group())
         loss = loss[0] / loss[1]
     else:
-        loss = torch.sum(losses.view(-1) * loss_mask) / loss_mask.sum()
+        loss = local_sum / local_count
 
     # Check individual rank losses are not NaN prior to DP all-reduce.
     if args.check_for_nan_in_loss_and_grad:
@@ -129,9 +144,10 @@ def loss_func(loss_mask: torch.Tensor, output_tensor: torch.Tensor):
         )
 
     # Reduce loss for logging.
-    averaged_loss = average_losses_across_data_parallel_group([loss])
+    if not token_weighted_dp:
+        reported_loss = average_losses_across_data_parallel_group([loss])[0]
 
-    return loss * args.context_parallel_size, {'lm loss': averaged_loss[0]}
+    return loss * args.context_parallel_size, {'lm loss': reported_loss}
 
 
 def forward_step(data_iterator, model: FlexGPTModel, extra_tensors_):
@@ -158,7 +174,9 @@ def forward_step(data_iterator, model: FlexGPTModel, extra_tensors_):
 
     output_tensor, output_extra_tensors = model(input_tensors, input_extra_tensors)
 
-    return output_tensor, output_extra_tensors, partial(loss_func, loss_mask)
+    return output_tensor, output_extra_tensors, partial(
+        loss_func, loss_mask, token_weighted_dp=get_model_config(model).token_weighted_dp
+    )
 
 
 def is_dataset_built_on_rank():

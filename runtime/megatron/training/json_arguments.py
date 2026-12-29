@@ -14,6 +14,12 @@ def load_json_args(json_file, args):
         args.tensor_parallel_size_of_each_stage = config_dict["tensor_parallel_size_of_each_stage"]
         args.data_parallel_size_of_each_stage = config_dict["data_parallel_size_of_each_stage"]
         args.context_parallel_size_of_each_stage = config_dict["context_parallel_size_of_each_stage"]
+        # The original CP=1 plans predate the separate ring and Ulysses fields.
+        if all(cp == 1 for cp in args.context_parallel_size_of_each_stage):
+            config_dict.setdefault("ulysses_context_parallel_size_of_each_stage", args.context_parallel_size_of_each_stage)
+            config_dict.setdefault("ring_context_parallel_size_of_each_stage", args.context_parallel_size_of_each_stage)
+            if "context_parallel_split_of_each_stage" in config_dict:
+                config_dict.setdefault("ring_context_parallel_split_of_each_stage", config_dict["context_parallel_split_of_each_stage"])
         args.ulysses_context_parallel_size_of_each_stage = config_dict["ulysses_context_parallel_size_of_each_stage"]
         args.ring_context_parallel_size_of_each_stage = config_dict["ring_context_parallel_size_of_each_stage"]
         args.data_parallel_split_of_each_stage = config_dict["data_parallel_split_of_each_stage"]

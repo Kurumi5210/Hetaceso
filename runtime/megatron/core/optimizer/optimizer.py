@@ -8,9 +8,7 @@ from itertools import chain
 from logging import getLogger
 from typing import Callable, List, Optional
 
-import amp_C
 import torch
-from apex.multi_tensor_apply import multi_tensor_applier
 
 from .. import parallel_state, tensor_parallel
 from ..dist_checkpointing.mapping import ShardedStateDict
@@ -21,7 +19,8 @@ from ..dist_checkpointing.optimizer import (
 )
 from ..dist_checkpointing.utils import add_prefix_for_sharding
 from ..transformer.module import param_is_not_shared
-from .clip_grads import clip_grad_norm_fp32, count_zeros_fp32
+from ._backends import fused_adam_state, load_optimizer_state, scale_tensors
+from .clip_grads import clip_grad_norm_fp32, count_zeros_fp32, is_norm_replica
 from .grad_scaler import MegatronGradScaler
 from .optimizer_config import OptimizerConfig
 
@@ -54,10 +53,10 @@ def _multi_tensor_copy_this_to_that(
     is not provided, we default back to simple loop copy to be compatible
     with bfloat16.
     """
-    if overflow_buf:
+    if overflow_buf is not None:
         overflow_buf.fill_(0)
         # Scaling with factor `1.0` is equivalent to copy.
-        multi_tensor_applier(amp_C.multi_tensor_scale, overflow_buf, [this, that], 1.0)
+        scale_tensors(this, that, 1.0, overflow_buf)
     else:
         for this_, that_ in zip(this, that):
             that_.copy_(this_)
@@ -106,6 +105,8 @@ class MegatronOptimizer(ABC):
           - should not be a replica due to tensor model parallelism.
         """
         params = self.get_parameters()
+        if not self.config.use_distributed_optimizer and not is_norm_replica(self.get_model_parallel_group()):
+            return []
         grads_for_norm = []
         for param in params:
             grad = param.grad
@@ -132,7 +133,10 @@ class MegatronOptimizer(ABC):
     def count_zeros(self) -> float:
         """Count number of zeros in model's gradients."""
         params = self.get_parameters()
-        return count_zeros_fp32(params, model_parallel_group=self.get_model_parallel_group())
+        group = self.get_model_parallel_group()
+        if not self.config.use_distributed_optimizer and not is_norm_replica(group):
+            params = []
+        return count_zeros_fp32(params, model_parallel_group=group)
 
     @abstractmethod
     def zero_grad(self, set_to_none: bool = True):
@@ -537,7 +541,7 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
     def sharded_state_dict(
         self, model_sharded_state_dict: ShardedStateDict, is_loading: bool = False
     ):
-        if is_loading:
+        if is_loading and self.init_state_fn is not None:
             self.init_state_fn(self.optimizer)
 
         state_dict = self.state_dict()
@@ -564,7 +568,9 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
             )
         ]
 
-        # Convert regular optimizer state
+        # Scalar steps are common metadata; tensors sharded like a parameter must match its shape.
+        if isinstance(self.optimizer, torch.optim.AdamW):
+            state_dict['optimizer'] = fused_adam_state(state_dict['optimizer'])
         optim_state_to_sharding_state(state_dict['optimizer'], id_to_sharded_param_map)
         return state_dict
 
@@ -574,7 +580,7 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         if optimizer_key not in state_dict:
             optimizer_key = 'optimizer_state_dict'
             logger.info('***WARNING*** loading optimizer from ' 'an old checkpoint ...')
-        self.optimizer.load_state_dict(state_dict[optimizer_key])
+        load_optimizer_state(self.optimizer, state_dict[optimizer_key])
 
         # Grad scaler.
         if 'grad_scaler' not in state_dict:
@@ -687,8 +693,21 @@ class FP32Optimizer(MegatronOptimizer):
     def state_dict(self):
         return self.optimizer.state_dict()
 
+    def sharded_state_dict(
+        self, model_sharded_state_dict: ShardedStateDict, is_loading: bool = False
+    ) -> ShardedStateDict:
+        if is_loading and self.init_state_fn is not None:
+            self.init_state_fn(self.optimizer)
+        state = self.state_dict()
+        # Store scalar Adam steps as group metadata, just like the BF16 optimizer.
+        if isinstance(self.optimizer, torch.optim.AdamW):
+            state = fused_adam_state(state)
+        param_map = get_param_id_to_sharded_param_map(model_sharded_state_dict, self.get_parameters())
+        optim_state_to_sharding_state(state, param_map)
+        return state
+
     def load_state_dict(self, state_dict):
-            self.optimizer.load_state_dict(state_dict)
+        load_optimizer_state(self.optimizer, state_dict)
 
 
 class ChainedOptimizer(MegatronOptimizer):

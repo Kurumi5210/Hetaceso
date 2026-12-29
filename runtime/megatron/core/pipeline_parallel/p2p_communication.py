@@ -98,11 +98,13 @@ def _create_recv_placeholder2(forward=True):
         cp_split_dim: int = recv_info["tensors"][key]["cp_split_dim"]
         dp_split_dim: int = recv_info["tensors"][key]["dp_split_dim"]
         for chunk_info in recv_info["tensors"][key]["split"]:
-            shape = recv_info["tensors"][key]["shape"]
+            shape = list(recv_info["tensors"][key]["shape"])
             recv_from_rank = chunk_info["rank"]
             ds_0, ds_1 = chunk_info["data_slices"]
-            shape[cp_split_dim] = ds_1.seqlen[1] - ds_1.seqlen[0]
-            shape[dp_split_dim] = ds_1.bs[1] - ds_1.bs[0]
+            if cp_split_dim != -1:
+                shape[cp_split_dim] = ds_1.seqlen[1] - ds_1.seqlen[0]
+            if dp_split_dim != -1:
+                shape[dp_split_dim] = ds_1.bs[1] - ds_1.bs[0]
             assert recv_from_rank not in flatten_tensor_recv_prev[key], 'each chunk should be received from different ranks' 
             flatten_tensor_recv_prev[key][recv_from_rank] = torch.empty(shape, requires_grad=True, device=torch.cuda.current_device(), dtype=dtype)
     return flatten_tensor_recv_prev
@@ -172,11 +174,9 @@ def _partition2(tensor: torch.Tensor, info, forward: bool):
 def _reshape2(recv_tensors, recv_info, forward):
     tensor_dict = {}
     extra_tensor_dict = {}
-    args = get_args()
-    origin_dtype = args.params_dtype
     for key in sorted(recv_info["tensors"]):
         recv_tensors_info = recv_info["tensors"][key]["split"]
-        origin_shape = recv_info["tensors"][key]["shape"]
+        origin_shape = list(recv_info["tensors"][key]["shape"])
         tp_split_dim: int = recv_info["tensors"][key]["tp_split_dim"]
         cp_split_dim: int = recv_info["tensors"][key]["cp_split_dim"]
         dp_split_dim: int = recv_info["tensors"][key]["dp_split_dim"]
@@ -187,7 +187,7 @@ def _reshape2(recv_tensors, recv_info, forward):
         if cp_split_dim != -1:
             origin_shape[cp_split_dim] = data_slice.seqlen[1] - data_slice.seqlen[0]
 
-        origin_tensor = torch.empty(origin_shape, dtype=origin_dtype, device=torch.cuda.current_device(), requires_grad=True)
+        origin_tensor = next(iter(recv_tensors[key].values())).new_empty(origin_shape, requires_grad=True)
         assert tp_split_dim == -1, "Not split TP"
 
 
@@ -886,7 +886,7 @@ def recv_backward(config: ModelParallelConfig) -> tuple[torch.Tensor, torch.Tens
     See _communicate for argument details.
     """
     if core.parallel_state.is_pipeline_last_stage():
-        output_tensor_grad = None
+        return None, None
     else:
         if config.timers is not None:
             config.timers('backward-recv', log_level=2).start()
@@ -1086,250 +1086,105 @@ def get_op_via_index(op_index, models):
     return None
 
 
+def _shared_tensor_routes(source_op, destination_op, info, local_rank, sending):
+    """Peer and local shard slice for each P2P transfer of a replicated or TP-sharded weight."""
+    source_ranks = mpu.get_ranks_via_pipeline_stage(mpu.get_pipeline_rank_via_op_index(source_op))
+    destination_ranks = mpu.get_ranks_via_pipeline_stage(mpu.get_pipeline_rank_via_op_index(destination_op))
+    source_tp = mpu.get_op_tp_size(source_op)
+    destination_tp = mpu.get_op_tp_size(destination_op)
+    source_replicas = len(source_ranks) // source_tp
+    dim = info["tp_split_dim"]
+    routes = []
+    for index, destination in enumerate(destination_ranks):
+        replica, shard = divmod(index, destination_tp)
+        # DP has already reduced gradients. Take each shard from one replica, also
+        # when the stages have unequal or non-divisible replica counts.
+        source_base = (replica % source_replicas) * source_tp
+        if dim == -1:
+            source = source_ranks[source_base + shard % source_tp]
+            if local_rank == (source if sending else destination):
+                routes.append((destination if sending else source, slice(None)))
+            continue
+        size = info["shape"][dim]
+        if size % source_tp or size % destination_tp:
+            raise ValueError(f"Shared dimension {size} must divide into {source_tp} and {destination_tp} TP shards")
+        source_width = size // source_tp
+        destination_width = size // destination_tp
+        destination_start = shard * destination_width
+        destination_end = destination_start + destination_width
+        for source_shard in range(destination_start // source_width, (destination_end - 1) // source_width + 1):
+            source = source_ranks[source_base + source_shard]
+            if local_rank != (source if sending else destination):
+                continue
+            source_start = source_shard * source_width
+            start = max(source_start, destination_start)
+            end = min(source_start + source_width, destination_end)
+            offset = source_start if sending else destination_start
+            routes.append((destination if sending else source, slice(start - offset, end - offset)))
+    return routes
+
+
+def _shared_tensor_chunk(tensor, dim, shard):
+    if dim == -1:
+        return tensor
+    return tensor.narrow(dim, shard.start, shard.stop - shard.start)
+
+
 def send_shared_tensors(op, models, grads=False):
-    
-    args = get_args()
-    shared_tensor = op.get_shared_tensor(grads=grads)
+    for key, tensor in sorted(op.get_shared_tensor(grads=grads).items()):
+        info = op.shared_weights_info[key]
+        sends = []
+        for routes in info["send_routes"].values():
+            for peer, shard in routes:
+                chunk = _shared_tensor_chunk(tensor, info["tp_split_dim"], shard).contiguous()
+                sends.append(torch.distributed.P2POp(torch.distributed.isend, chunk, peer))
+        if sends:
+            for work in torch.distributed.batch_isend_irecv(sends):
+                work.wait()
 
-    for key in sorted(shared_tensor):
-        for op_index in op.shared_weights_info[key]["sharing_with_ops"]:
-            if not op.shared_weights_info[key]["sharing_weights_in_same_pipeline_rank"][op_index]:
-                recv_ranks = op.shared_weights_info[key]["sharing_weights_with_ranks"][op_index]
-                if DEBUG_COMMUNICATE:
-                    print(f"rank {torch.distributed.get_rank()} recv_ranks = {recv_ranks}")
-                if len(recv_ranks) > 0:
-                    send_ops = []
-                    split_dim = op.shared_weights_info[key]["tp_split_dim"]
-
-                    for recv_tp_groups in recv_ranks:
-                        if len(recv_tp_groups) == 1:
-                            tensor_list = [shared_tensor[key]]
-                        else:
-                            if split_dim != -1:
-                                tensor_list = list(torch.chunk(shared_tensor[key], chunks=len(recv_tp_groups), dim=split_dim)) 
-                            else:
-                                tensor_list = []
-                                for _ in range(len(recv_tp_groups)):
-                                    tensor_list.append(shared_tensor[key])
-
-                        for i in range(len(tensor_list)):
-                            send_op = torch.distributed.P2POp(
-                                torch.distributed.isend, tensor_list[i].contiguous(), recv_tp_groups[i])
-                            send_ops.append(send_op) 
-
-                            if DEBUG_COMMUNICATE:
-                                current_rank = torch.distributed.get_rank()
-                                string = f"(shared) rank {current_rank} send to {recv_tp_groups[i]} size = {list(tensor_list[i].size())}"
-                                with open(f"{args.log_path}{args.log_name}_debug_communicate_rank{current_rank}.log", "a+") as f:
-                                    f.write(string+"\n")    
-
-                    if DEBUG_COMMUNICATE:
-                        print(f'rank {torch.distributed.get_rank()} send_ops = {len(send_ops)}')
-                    if len(send_ops) > 0:
-                        reqs = torch.distributed.batch_isend_irecv(send_ops)
-                        for req in reqs:
-                            req.wait()
-                        torch.cuda.synchronize()
 
 def recv_shared_tensors(op, models, grads=False):
-    args = get_args()
+    result = {}
+    for key, tensor in sorted(op.get_shared_tensor(grads=grads).items()):
+        info = op.shared_weights_info[key]
+        result[key] = []
+        for peer_op in info["sharing_with_ops"]:
+            if peer_op not in info["recv_routes"]:
+                local_peer = get_op_via_index(peer_op, models)
+                result[key].append(local_peer.get_shared_tensor(grads=grads)[key])
+                continue
+            received = torch.empty_like(tensor)
+            transfers = []
+            recvs = []
+            for peer, shard in info["recv_routes"][peer_op]:
+                view = _shared_tensor_chunk(received, info["tp_split_dim"], shard)
+                # NCCL requires contiguous P2P buffers.
+                buffer = view if view.is_contiguous() else torch.empty_like(view, memory_format=torch.contiguous_format)
+                recvs.append(torch.distributed.P2POp(torch.distributed.irecv, buffer, peer))
+                if buffer is not view:
+                    transfers.append((view, buffer))
+            for work in torch.distributed.batch_isend_irecv(recvs):
+                work.wait()
+            for view, buffer in transfers:
+                view.copy_(buffer)
+            result[key].append(received)
+    return result
 
-    recv_dict = {}
-    shared_tensor = op.get_shared_tensor(grads=False)
-    for key in sorted(shared_tensor):
-        recv_dict[key] = []
-
-    for key in sorted(shared_tensor):
-        if key == "position_embeddings" and not grads:
-            dtype = torch.float32
-        else:
-            dtype = args.params_dtype        
-        for op_index in op.shared_weights_info[key]["sharing_with_ops"]:
-            if op.shared_weights_info[key]["sharing_weights_in_same_pipeline_rank"][op_index]:
-                src_op = get_op_via_index(op_index, models)
-                recv_tensor = src_op.get_shared_tensor(grads=grads)
-                recv_dict[key].append(recv_tensor[key])
-            else:
-                send_ranks = op.shared_weights_info[key]["sharing_weights_with_ranks"][op_index]
-                if DEBUG_COMMUNICATE:
-                    print(f"rank {torch.distributed.get_rank()} send_ranks = {send_ranks}")
-                if len(send_ranks) > 0: 
-                    recv_ops = []
-                    tensor_list = []
-                    receive_size = list(shared_tensor[key].size())
-                    split_dim = op.shared_weights_info[key]["tp_split_dim"]
-                    if split_dim != -1:
-                        receive_size[split_dim] //= len(send_ranks[0])
-                        
-                    for send_tp_groups in send_ranks:
-                        tmp_tensor_list = []
-                        for _ in range(len(send_tp_groups)):
-                            tmp_tensor_list.append(torch.empty(receive_size, requires_grad=True, device=torch.cuda.current_device(), dtype=dtype))
-                        for i in range(len(tmp_tensor_list)):
-                            recv_op = torch.distributed.P2POp(
-                                torch.distributed.irecv, tmp_tensor_list[i], send_tp_groups[i])
-                            recv_ops.append(recv_op)
-                            if DEBUG_COMMUNICATE:
-                                current_rank = torch.distributed.get_rank()
-                                string = f"(shared) rank {current_rank} recv from {send_tp_groups[i]} size = {list(tmp_tensor_list[i].size())}"
-                                with open(f"{args.log_path}{args.log_name}_debug_communicate_rank{current_rank}.log", "a+") as f:
-                                    f.write(string+"\n")    
-                        tensor_list.append(tmp_tensor_list)
-
-                    if len(recv_ops) > 0:
-                        reqs = torch.distributed.batch_isend_irecv(recv_ops)
-                        for req in reqs:
-                            req.wait()
-                        torch.cuda.synchronize()
-
-                    if split_dim != -1:
-                        if len(tensor_list) == 1:
-                            recv_dict[key].append(torch.cat(tensor_list[0], dim=split_dim))
-                        else:
-                            result_tensor = torch.sum(torch.stack([torch.cat(tensor_list[i], dim=split_dim) for i in range(len(tensor_list))]), dim=0)
-                            recv_dict[key].append(result_tensor)
-                    else:
-                        if len(tensor_list) == 1:
-                            recv_dict[key].append(tensor_list[0][0])
-                        else:
-                            result_tensor = torch.sum(torch.stack([tensor_list[i][0] for i in range(len(tensor_list))]), dim=0)
-                            recv_dict[key].append(result_tensor)
-    return recv_dict
 
 def initialize_weights_sharing(models):
-    pipeline_rank = mpu.get_pipeline_model_parallel_rank() 
+    pipeline_rank = mpu.get_pipeline_model_parallel_rank()
     rank = torch.distributed.get_rank()
-    # initialize the ranks
     for model in models:
-        model = unwrap_model(model, (torchDDP, LocalDDP, Float16Module)) 
+        model = unwrap_model(model, (torchDDP, LocalDDP, Float16Module))
         for op in model.language_model.ops:
-            if len(op.shared_weights_info) > 0:
-                for key in sorted(op.shared_weights_info):
-                    op.shared_weights_info[key]["sharing_weights_in_same_pipeline_rank"] = {}   
-                    op.shared_weights_info[key]["sharing_weights_with_ranks"] = {}                      
-                    if op.shared_weights_info[key]["root"]:
-                        # calculate & store the destination ranks. 
-                        for op_index in op.shared_weights_info[key]["sharing_with_ops"]:
-                            dest_pipeline_rank = mpu.get_pipeline_rank_via_op_index(op_index)
-                            if dest_pipeline_rank == pipeline_rank:
-                                op.shared_weights_info[key]["sharing_weights_in_same_pipeline_rank"][op_index] = True
-                            else:
-                                op.shared_weights_info[key]["sharing_weights_in_same_pipeline_rank"][op_index] = False
-
-                                ranks_in_send_stage = mpu.get_ranks_via_pipeline_stage(pipeline_rank)
-                                ranks_in_receive_stage = mpu.get_ranks_via_pipeline_stage(dest_pipeline_rank)
-                                num_ranks_in_send_stage = len(ranks_in_send_stage)
-                                num_ranks_in_receive_stage = len(ranks_in_receive_stage)
-
-                                tp_size, cp_size, dp_size = mpu.get_op_tp_size(op.op_index), mpu.get_op_cp_size(op.op_index), mpu.get_op_dp_size(op.op_index)
-                                tp_size_next, cp_size_next, dp_size_next = mpu.get_op_tp_size(op_index), mpu.get_op_cp_size(op_index), mpu.get_op_dp_size(op_index)
-
-                                for i in range(num_ranks_in_send_stage):
-                                    if ranks_in_send_stage[i] == rank:
-                                        dp_id = i // (cp_size * tp_size)
-                                        cp_id = (i // tp_size) % cp_size
-                                        tp_id = i % tp_size
-
-                                next_dp_id = [dp_id]
-                                next_cp_id = [cp_id]
-                                next_tp_id = [tp_id]
-
-                                # if tp size goes smaller, then only tp_id % 0 shall send
-                                # elif tp size goes larger, then current rank shall send to all enlarged ranks
-                                if tp_size_next < tp_size:
-                                    ratio = tp_size // tp_size_next
-                                    next_tp_id = [tp_id // ratio]
-                                elif tp_size_next > tp_size:
-                                    ratio = tp_size_next // tp_size
-                                    next_tp_id = range(tp_id * ratio, (tp_id + 1)*ratio)
-                                # if cp size goes smaller, then all cp_id shall send
-                                # elif tp size goes larger, then current rank shall send to all enlarged ranks
-                                if cp_size_next < cp_size:
-                                    ratio = cp_size // cp_size_next
-                                    next_cp_id = [cp_id // ratio]
-                                if cp_size_next > cp_size:
-                                    ratio = cp_size_next // cp_size
-                                    next_cp_id = range(cp_id * ratio, (cp_id + 1)*ratio)
-                                # if dp size goes smaller, then all dp_id shall send
-                                # elif tp size goes larger, then current rank shall send to all enlarged ranks
-                                if dp_size_next < dp_size:
-                                    ratio = dp_size // dp_size_next
-                                    next_dp_id = [dp_id // ratio]
-                                if dp_size_next > dp_size:
-                                    ratio = dp_size_next // dp_size
-                                    next_dp_id = range(dp_id * ratio, (dp_id + 1)*ratio)
-                                
-                                print(f'rank {rank} root op {op.op_index} tp_id: {tp_id}, cp_id: {cp_id}, dp_id: {dp_id} key {key} sharing with op {op_index} next_dp_id {next_dp_id} next_cp_id {next_cp_id} next_tp_id {next_tp_id} ranks_in_send_stage {ranks_in_send_stage} ranks_in_receive_stage {ranks_in_receive_stage}')
-
-                                op.shared_weights_info[key]["sharing_weights_with_ranks"][op_index] = []
-                                if not (dp_size_next == dp_size and cp_size_next == cp_size and tp_size_next == tp_size):
-                                    for _dp_id in next_dp_id:
-                                        for _cp_id in next_cp_id:
-                                            tmp_list = []
-                                            for _tp_id in next_tp_id:
-                                                tmp_list.append(ranks_in_receive_stage[_dp_id * tp_size_next * cp_size_next + _cp_id * tp_size_next + _tp_id])
-                                            if len(tmp_list) > 0:
-                                                op.shared_weights_info[key]["sharing_weights_with_ranks"][op_index].append(list(tmp_list))
-                                print(f'rank {rank} op.shared_weights_info[key]["sharing_weights_with_ranks"][op_index]: {op.shared_weights_info[key]["sharing_weights_with_ranks"][op_index]}')
-                    else:
-                        assert len(op.shared_weights_info[key]["sharing_with_ops"]) == 1
-                        op_index = op.shared_weights_info[key]["sharing_with_ops"][0]
-                        src_pipeline_rank = mpu.get_pipeline_rank_via_op_index(op_index)
-                        if src_pipeline_rank == pipeline_rank:
-                            op.shared_weights_info[key]["sharing_weights_in_same_pipeline_rank"][op_index] = True
-                        else:
-                            op.shared_weights_info[key]["sharing_weights_in_same_pipeline_rank"][op_index] = False
-
-                            ranks_in_send_stage = mpu.get_ranks_via_pipeline_stage(src_pipeline_rank)
-                            ranks_in_receive_stage = mpu.get_ranks_via_pipeline_stage(pipeline_rank)
-                            num_ranks_in_send_stage = len(ranks_in_send_stage)
-                            num_ranks_in_receive_stage = len(ranks_in_receive_stage)
-
-                            tp_size, cp_size, dp_size = mpu.get_op_tp_size(op.op_index), mpu.get_op_cp_size(op.op_index), mpu.get_op_dp_size(op.op_index)
-                            tp_size_next, cp_size_next, dp_size_next = mpu.get_op_tp_size(op_index), mpu.get_op_cp_size(op_index), mpu.get_op_dp_size(op_index)
-
-                            for i in range(num_ranks_in_receive_stage):
-                                if ranks_in_receive_stage[i] == rank:
-                                    dp_id = i // (tp_size * cp_size)
-                                    cp_id = (i // tp_size) % cp_size
-                                    tp_id = i % tp_size
-
-                            next_dp_id = [dp_id]
-                            next_cp_id = [cp_id]
-                            next_tp_id = [tp_id]
-
-                            if tp_size_next > tp_size:
-                                ratio = tp_size_next // tp_size
-                                next_tp_id = range(tp_id * ratio, (tp_id + 1)*ratio)
-                            if tp_size_next < tp_size:
-                                ratio = tp_size // tp_size_next
-                                next_tp_id = [tp_id // ratio]
-                            if cp_size_next > cp_size:
-                                ratio = cp_size_next // cp_size
-                                next_cp_id = range(cp_id * ratio, (cp_id + 1)*ratio)
-                            if cp_size_next < cp_size:
-                                ratio = cp_size // cp_size_next
-                                next_cp_id = [cp_id // ratio]
-                            if dp_size_next > dp_size:
-                                ratio = dp_size_next // dp_size
-                                next_dp_id = range(dp_id * ratio, (dp_id + 1)*ratio)
-                            if dp_size_next < dp_size:
-                                ratio = dp_size // dp_size_next
-                                next_dp_id = [dp_id // ratio]
-
-                            print(f'rank {rank} op {op.op_index} key {key} sharing with op {op_index} next_dp_id {next_dp_id} next_cp_id {next_cp_id} next_tp_id {next_tp_id} ranks_in_send_stage {ranks_in_send_stage} ranks_in_receive_stage {ranks_in_receive_stage}')
-                            op.shared_weights_info[key]["sharing_weights_with_ranks"][op_index] = []
-
-                            if not (dp_size_next == dp_size and cp_size_next == cp_size and tp_size_next == tp_size):
-                                for _dp_id in next_dp_id:
-                                    for _cp_id in next_cp_id:
-                                        tmp_list = []
-                                        for _tp_id in next_tp_id:
-                                            tmp_list.append(ranks_in_send_stage[_dp_id * tp_size_next * cp_size_next + _cp_id * tp_size_next + _tp_id])
-                                        if len(tmp_list) > 0:
-                                            op.shared_weights_info[key]["sharing_weights_with_ranks"][op_index].append(list(tmp_list))
-                            
-                            print(f'rank {rank} op.shared_weights_info[key]["sharing_weights_with_ranks"][op_index]: {op.shared_weights_info[key]["sharing_weights_with_ranks"][op_index]}')
+            for info in op.shared_weights_info.values():
+                info["send_routes"] = {}
+                info["recv_routes"] = {}
+                for peer in info["sharing_with_ops"]:
+                    if mpu.get_pipeline_rank_via_op_index(peer) == pipeline_rank:
+                        continue
+                    info["send_routes"][peer] = _shared_tensor_routes(op.op_index, peer, info, rank, True)
+                    info["recv_routes"][peer] = _shared_tensor_routes(peer, op.op_index, info, rank, False)
 
     # send & receive tensors
     for model in models:
@@ -1350,6 +1205,12 @@ def initialize_weights_sharing(models):
 def synchronize_shared_weights_grads(models):
     for model in models:
         model = unwrap_model(model, (torchDDP, LocalDDP, Float16Module)) 
+        # FlexPipe DDP reduces over DP only. Reduce each endpoint's local CP
+        # contributions before exchanging one replica of a shared gradient.
+        for op in model.language_model.ops:
+            if op.shared_weights_info and mpu.get_op_cp_size(op.op_index) > 1:
+                for grad in op.get_shared_tensor(grads=True).values():
+                    torch.distributed.all_reduce(grad, group=mpu.get_context_parallel_group(op.op_index))
         # two-phase to avoid deadlock
         # Phase 1: root: receive, sum up, send out
         #          workers: send

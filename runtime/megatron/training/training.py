@@ -588,11 +588,10 @@ def train_step(forward_step_func, data_iterator,
 
     # All-reduce word_embeddings' grad across first and last stages to ensure
     # that word_embeddings parameters stay in sync.
-    timers('backward-embedding-all-reduce', log_level=2).start()
-    synchronize_shared_weights_grads(model)
-    timers('backward-embedding-all-reduce').stop()
-    
-    print(f'{torch.distributed.get_rank()} [DEBUG] synchronize_shared_weights_grads')
+    if args.share_embeddings_and_output_weights:
+        timers('backward-embedding-all-reduce', log_level=2).start()
+        synchronize_shared_weights_grads(model)
+        timers('backward-embedding-all-reduce').stop()
 
     if DEBUG_GRAD:
         string = f"=================== grad info AFTER sync [rank {torch.distributed.get_rank()}] ==================="

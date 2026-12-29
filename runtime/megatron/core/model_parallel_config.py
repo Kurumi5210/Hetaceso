@@ -65,6 +65,9 @@ class ModelParallelConfig:
     ###################
     # Training
     ###################
+    token_weighted_dp: bool = False
+    """Sum DP gradients when the loss divides by the valid-token count across replicas."""
+
     fp16: bool = False
     """If true, train with fp16 mixed precision training."""
 

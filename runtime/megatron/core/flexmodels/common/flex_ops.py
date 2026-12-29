@@ -85,14 +85,12 @@ class FlexModule(MegatronModule):
                     tensor_dict[key] = self.embedding.word_embeddings.weight.data
         return tensor_dict
 
+    @torch.no_grad()
     def set_shared_tensor(self, new_data, grads=False):
-        for key in sorted(self.shared_weights_info):
-            if key == "word_embeddings":
-                if len(new_data[key]) > 0:
-                    if grads:
-                        self.embedding.word_embeddings.weight.main_grad = new_data[key][0]
-                    else:
-                        self.embedding.word_embeddings.weight.data = new_data[key][0]
+        for key, tensor in self.get_shared_tensor(grads=grads).items():
+            if new_data[key]:
+                # main_grad may be a view into a contiguous DDP buffer.
+                tensor.copy_(new_data[key][0])
 
 @dataclass
 class OpInfo:
@@ -134,8 +132,6 @@ class FlexEmbedding(FlexModule):
             num_tokentypes=num_tokentypes,
         )
 
-        self.embedding.word_embeddings.weight.shared_embedding = True
-
         if self.position_embedding_type == "rope":
             self.rotary_pos_emb = RotaryEmbedding(
                 kv_channels=self.config.kv_channels,
@@ -176,15 +172,17 @@ class FlexEmbedding(FlexModule):
             }
         }
         
-        self.shared_weights_info = {
-            "word_embeddings": {
-                "root": True,
-                "sharing_with_ops": [config.num_layers * 2 + 1],
-                "shape": [config.padded_vocab_size, config.hidden_size],
-                "tp_split_dim": 0,
-                "dp_split_dim": -1,
+        if config.share_embeddings_and_output_weights:
+            self.embedding.word_embeddings.weight.shared_embedding = True
+            self.shared_weights_info = {
+                "word_embeddings": {
+                    "root": True,
+                    "sharing_with_ops": [config.num_layers * 2 + 1],
+                    "shape": [config.padded_vocab_size, config.hidden_size],
+                    "tp_split_dim": 0,
+                    "dp_split_dim": -1,
+                }
             }
-        }
         
         if self.config.timers:
             self.hooks = OpHooks(self.op_name, self.config.timers, 0)
@@ -544,18 +542,6 @@ class FlexLayerNormPostProcess(FlexModule):
             grad_output_buffer=self.grad_output_buffer,
         )
         
-        self.embedding = LanguageModelEmbedding(
-            config=self.config,
-            vocab_size=config.padded_vocab_size,
-            max_sequence_length=config.max_position_embeddings,
-            position_embedding_type=config.position_embedding_type,
-            num_tokentypes=num_tokentypes,
-        )
-        self.embedding.word_embeddings.weight.data.fill_(0)
-        self.embedding.word_embeddings.weight.shared = True
-
-        self.embedding.word_embeddings.weight.shared_embedding = True
-
         self.weight_size = config.padded_vocab_size * config.hidden_size / self.tp_size
 
         self.input_tensors_info = {
@@ -584,15 +570,26 @@ class FlexLayerNormPostProcess(FlexModule):
             }
         }
 
-        self.shared_weights_info = {
-            "word_embeddings": {
-                "root": False,
-                "sharing_with_ops": [0],
-                "shape": [self.padded_vocab_size, self.hidden_size],
-                "tp_split_dim": 0,
-                "dp_split_dim": -1,
+        if config.share_embeddings_and_output_weights:
+            self.embedding = LanguageModelEmbedding(
+                config=self.config,
+                vocab_size=config.padded_vocab_size,
+                max_sequence_length=config.max_position_embeddings,
+                position_embedding_type=config.position_embedding_type,
+                num_tokentypes=num_tokentypes,
+            )
+            self.embedding.word_embeddings.weight.data.zero_()
+            self.embedding.word_embeddings.weight.shared = True
+            self.embedding.word_embeddings.weight.shared_embedding = True
+            self.shared_weights_info = {
+                "word_embeddings": {
+                    "root": False,
+                    "sharing_with_ops": [0],
+                    "shape": [self.padded_vocab_size, self.hidden_size],
+                    "tp_split_dim": 0,
+                    "dp_split_dim": -1,
+                }
             }
-        }
         
         if self.config.timers:
             self.hooks = OpHooks(self.op_name, self.config.timers, 0)
@@ -618,7 +615,9 @@ class FlexLayerNormPostProcess(FlexModule):
         final_layernorm_output = self.final_layernorm(hidden_states)
 
         # always post process
-        weights = self.embedding.word_embeddings.weight
+        weights = None
+        if self.config.share_embeddings_and_output_weights:
+            weights = self.embedding.word_embeddings.weight
 
         output, _ = self.output_layer(final_layernorm_output, weights)
 

@@ -1418,17 +1418,17 @@ class ParallelTransformer(MegatronModule):
             global transformer_engine
             import transformer_engine
             from importlib.metadata import version
-            from pkg_resources import packaging
+            from packaging.version import Version
 
-            te_version = packaging.version.Version(version("transformer-engine"))
-            if te_version >= packaging.version.Version("0.8.0"):
+            te_version = Version(version("transformer-engine"))
+            if te_version >= Version("0.8.0"):
                 self.transformer_engine_v_0_8 = True
-            if te_version >= packaging.version.Version("0.10.0"):
+            if te_version >= Version("0.10.0"):
                 self.transformer_engine_v_0_10 = True
-            if te_version >= packaging.version.Version("0.11.0"):
+            if te_version >= Version("0.11.0"):
                 self.transformer_engine_v_0_11 = True
 
-            del version, packaging
+            del version, Version
 
             assert not args.squared_relu, "TransformerEngine does not support squared relu activation."
 

@@ -134,13 +134,16 @@ class DistributedDataParallel(MegatronModule):
 
             return buffers
 
-        data_parallel_world_size = torch.distributed.get_world_size(data_parallel_group)
+        # A token-weighted loss already includes the denominator for all DP replicas.
+        gradient_scaling_factor = 1.0
+        if not config.token_weighted_dp:
+            gradient_scaling_factor /= torch.distributed.get_world_size(data_parallel_group)
 
         # Allocate the param+grad buffers for dense params' grads.
         self.buffers = allocate_buffers_for_parameters(
             dense_params,
             data_parallel_group,
-            gradient_scaling_factor=1.0 / data_parallel_world_size,
+            gradient_scaling_factor=gradient_scaling_factor,
         )
 
         # Allocate separate param+grad buffers for expert parallel params' grads.
@@ -149,7 +152,7 @@ class DistributedDataParallel(MegatronModule):
             self.expert_parallel_buffers = allocate_buffers_for_parameters(
                 expert_parallel_params,
                 expert_data_parallel_group,
-                gradient_scaling_factor=1.0 / data_parallel_world_size,
+                gradient_scaling_factor=gradient_scaling_factor,
             )
         else:
             self.expert_parallel_buffers = []

@@ -2,16 +2,23 @@
 
 """Gradient clipping."""
 
-import os
 from typing import List, Optional, Union
 
-import amp_C
 import torch
-from apex.multi_tensor_apply import multi_tensor_applier
 from torch import inf
 
+from ._backends import l2_norm, scale_tensors
+from .. import parallel_state
 from ..tensor_parallel import param_is_not_tensor_parallel_duplicate
 from ..transformer.module import param_is_not_shared
+
+
+def is_norm_replica(model_parallel_group):
+    # FlexPipe reduces over WORLD when each stage has a different DP degree.
+    # Replicated gradients still get clipped on every rank.
+    return model_parallel_group is not None or (
+        parallel_state.get_data_parallel_rank() == 0 and parallel_state.get_context_parallel_rank() == 0
+    )
 
 
 def clip_grad_norm_fp32(
@@ -58,33 +65,22 @@ def clip_grad_norm_fp32(
     # Norm parameters.
     max_norm = float(max_norm)
     norm_type = float(norm_type)
-    total_norm = 0.0
+    device = grads[0].device if grads else torch.device('cuda', torch.cuda.current_device())
+    total_norm = torch.zeros(1, dtype=torch.float32, device=device)
 
     # Calculate norm.
     if norm_type == inf:
-        total_norm = max(grad.abs().max() for grad in grads_for_norm)
-        total_norm_cuda = torch.tensor([float(total_norm)], dtype=torch.float, device='cuda')
+        if grads_for_norm:
+            total_norm = torch.stack([grad.abs().max() for grad in grads_for_norm]).max().reshape(1)
         # Take max across all model-parallel GPUs.
         torch.distributed.all_reduce(
-            total_norm_cuda, op=torch.distributed.ReduceOp.MAX, group=model_parallel_group
+            total_norm, op=torch.distributed.ReduceOp.MAX, group=model_parallel_group
         )
-        total_norm = total_norm_cuda[0].item()
+        total_norm = total_norm.item()
 
     else:
         if norm_type == 2.0:
-            dummy_overflow_buf = torch.tensor([0], dtype=torch.int, device='cuda')
-            # Use apex's multi-tensor applier for efficiency reasons.
-            # Multi-tensor applier takes a function and a list of list
-            # and performs the operation on that list all in one kernel.
-            if grads_for_norm:
-                grad_norm, _ = multi_tensor_applier(
-                    amp_C.multi_tensor_l2norm,
-                    dummy_overflow_buf,
-                    [grads_for_norm],
-                    False,  # no per-parameter norm
-                )
-            else:
-                grad_norm = torch.tensor([0], dtype=torch.float, device='cuda')
+            grad_norm = l2_norm(grads_for_norm, device)
             # Since we will be summing across data parallel groups,
             # we need the pow(norm-type).
             total_norm = grad_norm ** norm_type
@@ -103,10 +99,7 @@ def clip_grad_norm_fp32(
     # Scale.
     clip_coeff = max_norm / (total_norm + 1.0e-6)
     if clip_coeff < 1.0:
-        dummy_overflow_buf = torch.tensor([0], dtype=torch.int, device='cuda')
-        multi_tensor_applier(
-            amp_C.multi_tensor_scale, dummy_overflow_buf, [grads, grads], clip_coeff
-        )
+        scale_tensors(grads, grads, clip_coeff)
 
     return total_norm
 

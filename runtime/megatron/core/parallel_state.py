@@ -370,6 +370,8 @@ def initialize_model_parallel_flexpipe2(
     # if rank == 1:
     #     pdb.set_trace()
 
+    # With device-bound NCCL, nonmembers must join the same communicator splits
+    # as members, in the same order, before any rank can enter training.
     start_rank = 0
     for i in range(pipeline_model_parallel_size):
         _ALL_PP_STAGE_RANKS[i] = list(range(start_rank, start_rank + num_gpus[i]))
@@ -385,7 +387,7 @@ def initialize_model_parallel_flexpipe2(
                 )
             )
             _ALL_TP_GROUP_RANKS[i].append(tp_group_ranks)
-            tp_group = get_group(tp_group_ranks)
+            tp_group = get_group(tp_group_ranks, use_local_synchronization=False)
 
             if rank in tp_group_ranks:
                 for _ in range(num_ops_in_each_stage[i]):
@@ -421,7 +423,7 @@ def initialize_model_parallel_flexpipe2(
                     )
                 )
                 _ALL_CP_GROUP_RANKS[i].append(cp_group_ranks)
-                cp_group = get_group(cp_group_ranks)
+                cp_group = get_group(cp_group_ranks, use_local_synchronization=False)
                 if rank in cp_group_ranks:
                     for _ in range(num_ops_in_each_stage[i]):
                         _CONTEXT_PARALLEL_GROUP.append(cp_group)
@@ -482,9 +484,8 @@ def initialize_model_parallel_flexpipe2(
                     )
                 )
                 _ALL_ULYSSES_CP_GROUP_RANKS[i].append(ulysses_cp_group_ranks)
-                rank = torch.distributed.get_rank()
+                ulysses_cp_group = get_group(ulysses_cp_group_ranks, use_local_synchronization=False)
                 if rank in ulysses_cp_group_ranks:
-                    ulysses_cp_group = get_group(ulysses_cp_group_ranks)
                     for _ in range(num_ops_in_each_stage[i]):
                         _ULYSSES_CONTEXT_PARALLEL_GROUP.append(ulysses_cp_group)
                         _ULYSSES_CONTEXT_PARALLEL_RANKS.append(ulysses_cp_group_ranks)
@@ -532,7 +533,7 @@ def initialize_model_parallel_flexpipe2(
                     )
                 )
                 _ALL_RING_CP_GROUP_RANKS[i].append(ring_cp_group_ranks)
-                ring_cp_group = get_group(ring_cp_group_ranks)
+                ring_cp_group = get_group(ring_cp_group_ranks, use_local_synchronization=False)
                 if rank in ring_cp_group_ranks:
                     for _ in range(num_ops_in_each_stage[i]):
                         _RING_CONTEXT_PARALLEL_GROUP.append(ring_cp_group)
@@ -563,7 +564,7 @@ def initialize_model_parallel_flexpipe2(
                 )
             )
             _ALL_DP_GROUP_RANKS[i].append(dp_group_ranks)
-            dp_group = get_group(dp_group_ranks)
+            dp_group = get_group(dp_group_ranks, use_local_synchronization=False)
             if rank in dp_group_ranks:
                 for _ in range(num_ops_in_each_stage[i]):
                     _DATA_PARALLEL_GROUP.append(dp_group)
@@ -625,12 +626,12 @@ def initialize_model_parallel_flexpipe2(
         embedding_ranks = ranks
         position_embedding_ranks = ranks
 
-    group = get_group(embedding_ranks)
+    group = get_group(embedding_ranks, use_local_synchronization=False)
     if rank in embedding_ranks:
         _EMBEDDING_GROUP = group
     _EMBEDDING_GLOBAL_RANKS = embedding_ranks
 
-    group = get_group(position_embedding_ranks)
+    group = get_group(position_embedding_ranks, use_local_synchronization=False)
     if rank in position_embedding_ranks:
         _POSITION_EMBEDDING_GROUP = group
     _POSITION_EMBEDDING_GLOBAL_RANKS = position_embedding_ranks
@@ -640,19 +641,12 @@ def initialize_model_parallel_flexpipe2(
     global _OP_RESHARDING_RANKS
     _OP_RESHARDING_RANKS = [None for _ in range(sum(_NUM_OPS_IN_EACH_STAGE_LIST))]
 
-    for i in range(1, pipeline_model_parallel_size):
-        fwd_reshard_stage(
-            i, data_parallel_split_of_each_stage,
-            ring_context_parallel_split_of_each_stage,
-            ulysses_context_parallel_size_of_each_stage
-        )
-    for i in range(0, pipeline_model_parallel_size - 1):
-        bwd_reshard_stage(
-            i, data_parallel_split_of_each_stage,
-            ring_context_parallel_split_of_each_stage,
-            ulysses_context_parallel_size_of_each_stage
-        )
-    
+    for stage in range(1, pipeline_model_parallel_size):
+        previous_ranks = ranks_in_each_pipe_stage[stage - 1]
+        current_ranks = ranks_in_each_pipe_stage[stage]
+        _FWD_RESHARD.update(_activation_reshard(previous_ranks, current_ranks))
+        _BWD_RESHARD.update(_activation_reshard(current_ranks, previous_ranks))
+
     if DEBUG_PARALLEL_STATES:
         with open(f"./logs/DEBUG_PARALLEL_STATES_{rank}.log", "w") as f:
             f.write(f'[DEBUG]|rank {torch.distributed.get_rank()}|\n\
@@ -708,294 +702,32 @@ def initialize_model_parallel_flexpipe2(
     
     _set_global_memory_buffer()
 
-def fwd_reshard_stage(
-    idx: int,
-    data_parallel_split_of_each_stage: list[list[int]],
-    ring_context_parallel_split_of_each_stage: list[list[int]],
-    ulysses_context_parallel_size_of_each_stage: list[int],
-):
-    '''
-    
-    '''
-    global  _ALL_PP_STAGE_RANKS, _RANK_INFOS, _FWD_RESHARD
-    # DataSlice -> rank
-    prev_stage_split: dict[DataSlice, list[int]] = {}
-    # DataSlice -> idx, for load balance
-    prev_stage_split_load_balance: dict[DataSlice, int] = {}
-    batch_start = 0
-    for i in data_parallel_split_of_each_stage[idx - 1]:
-        seq_start = 0
-        for j in ring_context_parallel_split_of_each_stage[idx - 1]:
-            each_k_seqlen = j // ulysses_context_parallel_size_of_each_stage[idx - 1]
-            for k in range(ulysses_context_parallel_size_of_each_stage[idx - 1]):
-                prev_stage_split[
-                    DataSlice((batch_start, batch_start + i), (seq_start, seq_start + each_k_seqlen))
-                ] = []
-                seq_start += each_k_seqlen
-        batch_start += i
+def _activation_reshard(source_ranks, destination_ranks):
+    """Map each receiving rank's (batch, sequence) rectangle to source shards."""
+    replicas = {}
+    for rank in source_ranks:
+        replicas.setdefault(_RANK_INFOS[rank].ds, []).append(rank)
 
-    # DataSlice -> rank
-    curr_stage_split: dict[DataSlice, list[int]] = {}
-    batch_start = 0
-    for i in data_parallel_split_of_each_stage[idx]:
-        seq_start = 0
-        for j in ring_context_parallel_split_of_each_stage[idx]:
-            each_k_seqlen = j // ulysses_context_parallel_size_of_each_stage[idx]
-            for k in range(ulysses_context_parallel_size_of_each_stage[idx]):
-                curr_stage_split[
-                    DataSlice((batch_start, batch_start + i), (seq_start, seq_start + each_k_seqlen))
-                ] = []
-                seq_start += each_k_seqlen
-        batch_start += i
-
-    for rank in _ALL_PP_STAGE_RANKS[idx - 1]:
-        print(f'{torch.distributed.get_rank()} rank: {rank}, prev_stage_split: {prev_stage_split} _ALL_PP_STAGE_RANKS: {_ALL_PP_STAGE_RANKS} idx {idx}')
-        prev_stage_split[_RANK_INFOS[rank].ds].append(rank)
-    for rank in _ALL_PP_STAGE_RANKS[idx]:
-        curr_stage_split[_RANK_INFOS[rank].ds].append(rank)
-
-    # key这个DataSlice, 可以与value[0]的DataSlice相交，交集是value[1]的DataSlice
-    split_strategy: dict[DataSlice, list[tuple[DataSlice, DataSlice]]] = {}
-
-    for ds in curr_stage_split.keys():
-        chunks: list[DataSlice] = [ds]
-        for prev_ds in prev_stage_split.keys():
-            if len(chunks) == 0:
-                break
-            chunk = chunks[0]
-            if (chunk.bs[1] > prev_ds.bs[0] and prev_ds.bs[1] > chunk.bs[0]) and (
-                chunk.seqlen[1] > prev_ds.seqlen[0] and prev_ds.seqlen[1] > chunk.seqlen[0]):
-                print(f'{torch.distributed.get_rank()} enter chunk: {chunk} prev_ds: {prev_ds}')
-                # 交集
-                bs_start = max(chunk.bs[0], prev_ds.bs[0])
-                bs_end = min(chunk.bs[1], prev_ds.bs[1])
-                seq_start = max(chunk.seqlen[0], prev_ds.seqlen[0])
-                seq_end = min(chunk.seqlen[1], prev_ds.seqlen[1])
-
-                if ds in split_strategy:
-                    split_strategy[ds].add(
-                        (
-                            prev_ds,
-                            DataSlice((bs_start, bs_end), (seq_start, seq_end)),
-                        )
-                    )
-                else:
-                    s = set()
-                    s.add(
-                        (
-                            prev_ds,
-                            DataSlice((bs_start, bs_end), (seq_start, seq_end)),
-                        )
-                    )
-                    split_strategy[ds] = s
-                # 差集
-                diff_chunks = []
-                # 上侧差集
-                if chunk.bs[0] < bs_start:
-                    diff_chunks.append(
-                        DataSlice(
-                            (chunk.bs[0], bs_start), (chunk.seqlen[0], chunk.seqlen[1])
-                        )
-                    )
-                # 下侧差集
-                if chunk.bs[1] > bs_end:
-                    diff_chunks.append(
-                        DataSlice(
-                            (bs_end, chunk.bs[1]), (chunk.seqlen[0], chunk.seqlen[1])
-                        )
-                    )
-                # 左侧差集
-                if chunk.seqlen[0] < seq_start:
-                    diff_chunks.append(
-                        DataSlice(
-                            (max(bs_start, chunk.bs[0]), min(bs_end, chunk.bs[1])),
-                            (chunk.seqlen[0], seq_start)
-                        )
-                    )
-                # 右侧差集
-                if chunk.seqlen[1] > seq_end:
-                    diff_chunks.append(
-                        DataSlice(
-                            (max(bs_start, chunk.bs[0]), min(bs_end, chunk.bs[1])),
-                            (seq_end, chunk.seqlen[1])
-                        )
-                    )
-                chunks.extend(diff_chunks)
-                del chunks[0]
-
-    # print(f"{split_strategy}")
-
-    for rank in _ALL_PP_STAGE_RANKS[idx]:
-        # 当前rank的DataSlice
-        curr_ds = _RANK_INFOS[rank].ds
-        # curr_ds_idx = curr_stage_split[curr_ds].index(rank)
-        for prev_split_strategy in split_strategy[curr_ds]:
-            # prev中有这个分配策略的所有rank
-            prev_ranks = prev_stage_split[prev_split_strategy[0]]
-            if prev_split_strategy[0] in prev_stage_split_load_balance:
-                prev_stage_split_load_balance[prev_split_strategy[0]] = (
-                    prev_stage_split_load_balance[prev_split_strategy[0]] + 1
-                ) % len(prev_ranks)
-            else:
-                prev_stage_split_load_balance[prev_split_strategy[0]] = 0
-            prev_rank = prev_ranks[
-                prev_stage_split_load_balance[prev_split_strategy[0]]
-            ]
-            if rank in _FWD_RESHARD:
-                _FWD_RESHARD[rank]["split"].append(
-                    (prev_rank, prev_split_strategy[0], prev_split_strategy[1])
-                )
-            else:
-                _FWD_RESHARD[rank] = {
-                    "data_slice": _RANK_INFOS[rank].ds,
-                    "split": [(prev_rank, prev_split_strategy[0], prev_split_strategy[1])]
-                }
-
-    print(f"{torch.distributed.get_rank()} _FWD_RESHARD: {_FWD_RESHARD}")
-
-def bwd_reshard_stage(
-    idx: int,
-    data_parallel_split_of_each_stage: list[list[int]],
-    ring_context_parallel_split_of_each_stage: list[list[int]],
-    ulysses_context_parallel_size_of_each_stage: list[int],
-):
-    '''
-    
-    '''
-    global  _ALL_PP_STAGE_RANKS, _RANK_INFOS, _BWD_RESHARD
-    # DataSlice -> rank
-    next_stage_split: dict[DataSlice, list[int]] = {}
-    # DataSlice -> idx, for load balance
-    next_stage_split_load_balance: dict[DataSlice, int] = {}
-    batch_start = 0
-    for i in data_parallel_split_of_each_stage[idx + 1]:
-        seq_start = 0
-        for j in ring_context_parallel_split_of_each_stage[idx + 1]:
-            each_k_seqlen = j // ulysses_context_parallel_size_of_each_stage[idx + 1]
-            for k in range(ulysses_context_parallel_size_of_each_stage[idx + 1]):
-                next_stage_split[
-                    DataSlice((batch_start, batch_start + i), (seq_start, seq_start + each_k_seqlen))
-                ] = []
-                seq_start += each_k_seqlen
-        batch_start += i
-
-    # DataSlice -> rank
-    curr_stage_split: dict[DataSlice, list[int]] = {}
-    batch_start = 0
-    for i in data_parallel_split_of_each_stage[idx]:
-        seq_start = 0
-        for j in ring_context_parallel_split_of_each_stage[idx]:
-            each_k_seqlen = j // ulysses_context_parallel_size_of_each_stage[idx]
-            for k in range(ulysses_context_parallel_size_of_each_stage[idx]):
-                curr_stage_split[
-                    DataSlice((batch_start, batch_start + i), (seq_start, seq_start + each_k_seqlen))
-                ] = []
-                seq_start += each_k_seqlen
-        batch_start += i
-
-    for rank in _ALL_PP_STAGE_RANKS[idx + 1]:
-        next_stage_split[_RANK_INFOS[rank].ds].append(rank)
-    for rank in _ALL_PP_STAGE_RANKS[idx]:
-        curr_stage_split[_RANK_INFOS[rank].ds].append(rank)
-
-    # key这个DataSlice, 可以与value[0]的DataSlice相交，交集是value[1]的DataSlice
-    split_strategy: dict[DataSlice, list[tuple[DataSlice, DataSlice]]] = {}
-
-    for ds in curr_stage_split.keys():
-        chunks: list[DataSlice] = [ds]
-        for next_ds in next_stage_split.keys():
-            if len(chunks) == 0:
-                break
-            chunk = chunks[0]
-            if (chunk.bs[1] > next_ds.bs[0] and next_ds.bs[1] > chunk.bs[0]) and (
-                chunk.seqlen[1] > next_ds.seqlen[0] and next_ds.seqlen[1] > chunk.seqlen[0]):
-                print(f'{torch.distributed.get_rank()} enter chunk: {chunk} next_ds: {next_ds}')
-                # 交集
-                bs_start = max(chunk.bs[0], next_ds.bs[0])
-                bs_end = min(chunk.bs[1], next_ds.bs[1])
-                seq_start = max(chunk.seqlen[0], next_ds.seqlen[0])
-                seq_end = min(chunk.seqlen[1], next_ds.seqlen[1])
-
-                if ds in split_strategy:
-                    split_strategy[ds].add(
-                        (
-                            next_ds,
-                            DataSlice((bs_start, bs_end), (seq_start, seq_end)),
-                        )
-                    )
-                else:
-                    s = set()
-                    s.add(
-                        (
-                            next_ds,
-                            DataSlice((bs_start, bs_end), (seq_start, seq_end)),
-                        )
-                    )
-                    split_strategy[ds] = s
-                # 差集
-                diff_chunks = []
-                # 上侧差集
-                if chunk.bs[0] < bs_start:
-                    diff_chunks.append(
-                        DataSlice(
-                            (chunk.bs[0], bs_start), (chunk.seqlen[0], chunk.seqlen[1])
-                        )
-                    )
-                # 下侧差集
-                if chunk.bs[1] > bs_end:
-                    diff_chunks.append(
-                        DataSlice(
-                            (bs_end, chunk.bs[1]), (chunk.seqlen[0], chunk.seqlen[1])
-                        )
-                    )
-                # 左侧差集
-                if chunk.seqlen[0] < seq_start:
-                    diff_chunks.append(
-                        DataSlice(
-                            (max(bs_start, chunk.bs[0]), min(bs_end, chunk.bs[1])),
-                            (chunk.seqlen[0], seq_start)
-                        )
-                    )
-                # 右侧差集
-                if chunk.seqlen[1] > seq_end:
-                    diff_chunks.append(
-                        DataSlice(
-                            (max(bs_start, chunk.bs[0]), min(bs_end, chunk.bs[1])),
-                            (seq_end, chunk.seqlen[1])
-                        )
-                    )
-                chunks.extend(diff_chunks)
-                del chunks[0]
-
-    # print(f"{split_strategy}")
-
-    for rank in _ALL_PP_STAGE_RANKS[idx]:
-        # 当前rank的DataSlice
-        curr_ds = _RANK_INFOS[rank].ds
-        # curr_ds_idx = curr_stage_split[curr_ds].index(rank)
-        for next_split_strategy in split_strategy[curr_ds]:
-            # next中有这个分配策略的所有rank
-            next_ranks = next_stage_split[next_split_strategy[0]]
-            if next_split_strategy[0] in next_stage_split_load_balance:
-                next_stage_split_load_balance[next_split_strategy[0]] = (
-                    next_stage_split_load_balance[next_split_strategy[0]] + 1
-                ) % len(next_ranks)
-            else:
-                next_stage_split_load_balance[next_split_strategy[0]] = 0
-            next_rank = next_ranks[
-                next_stage_split_load_balance[next_split_strategy[0]]
-            ]
-            if rank in _BWD_RESHARD:
-                _BWD_RESHARD[rank].append(
-                    (next_rank, next_split_strategy[0], next_split_strategy[1])
-                )
-            else:
-                _BWD_RESHARD[rank] = {
-                    "data_slice": _RANK_INFOS[rank].ds,
-                    "split": [(next_rank, next_split_strategy[0], next_split_strategy[1])]
-                }
-
-    print(f"{torch.distributed.get_rank} _BWD_RESHARD: {_BWD_RESHARD}")
+    next_replica = dict.fromkeys(replicas, 0)
+    plan = {}
+    for rank in destination_ranks:
+        target = _RANK_INFOS[rank].ds
+        chunks = []
+        covered = 0
+        for source, ranks in replicas.items():
+            b0, b1 = max(target.bs[0], source.bs[0]), min(target.bs[1], source.bs[1])
+            s0, s1 = max(target.seqlen[0], source.seqlen[0]), min(target.seqlen[1], source.seqlen[1])
+            if b0 >= b1 or s0 >= s1:
+                continue
+            # TP replicas carry the same activation. Alternate the replica sending each chunk.
+            peer = ranks[next_replica[source]]
+            next_replica[source] = (next_replica[source] + 1) % len(ranks)
+            chunks.append((peer, source, DataSlice((b0, b1), (s0, s1))))
+            covered += (b1 - b0) * (s1 - s0)
+        if covered != (target.bs[1] - target.bs[0]) * (target.seqlen[1] - target.seqlen[0]):
+            raise ValueError(f"Pipeline source shards do not cover rank {rank}'s {target}")
+        plan[rank] = {"data_slice": target, "split": chunks}
+    return plan
 
 
 def initialize_model_parallel_flexpipe(num_ops_in_each_stage: list[int],
@@ -2039,9 +1771,7 @@ def get_virtual_pipeline_model_parallel_world_size():
 def get_tensor_model_parallel_src_rank():
     """Calculate the global rank corresponding to the first local rank
     in the tensor model parallel group."""
-    global_rank = torch.distributed.get_rank()
-    local_world_size = get_tensor_model_parallel_world_size()
-    return (global_rank // local_world_size) * local_world_size
+    return torch.distributed.get_global_rank(get_tensor_model_parallel_group(), 0)
 
 
 def get_data_parallel_src_rank(with_context_parallel=False):
@@ -2397,10 +2127,12 @@ def bitmap(ranks):
         bits = bits[0:rank] + '1' + bits[rank+1:]
     return bits
 
-def get_group(ranks):
+def get_group(ranks, *, use_local_synchronization=True):
     group_bits = bitmap(ranks)
     if group_bits not in all_groups: 
-        all_groups[group_bits] = torch.distributed.new_group(list(ranks), backend='nccl', use_local_synchronization=True)
+        all_groups[group_bits] = torch.distributed.new_group(
+            list(ranks), backend='nccl', use_local_synchronization=use_local_synchronization
+        )
 
     return all_groups[group_bits]
 

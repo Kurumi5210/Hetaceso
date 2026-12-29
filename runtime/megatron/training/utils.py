@@ -6,15 +6,8 @@ import sys
 
 import torch
 import torch.distributed
-try:
-    from apex.multi_tensor_apply import multi_tensor_applier
-except ImportError:
-    multi_tensor_applier = None
-
-try:
-    import amp_C
-except ImportError:
-    amp_C = None
+from megatron.core.optimizer._backends import l2_norm
+from megatron.core.optimizer.clip_grads import is_norm_replica
 
 from megatron.training import (
     get_args,
@@ -55,10 +48,14 @@ def calc_params_l2_norm(model):
         model = [model]
     # Remove duplicate params.
     params_data = []
+    expert_parallel = getattr(args, 'expert_model_parallel_size', 1) > 1
+    group = mpu.get_model_parallel_group()
+    if not expert_parallel and not is_norm_replica(group):
+        model = []
     for model_ in model:
         for param in model_.parameters():
             is_not_tp_duplicate = param_is_not_tensor_parallel_duplicate(param)
-            if mpu.get_expert_model_parallel_rank() > 0:
+            if expert_parallel and mpu.get_expert_model_parallel_rank() > 0:
                 if not getattr(param, 'allreduce', True) and is_not_tp_duplicate:
                     assert param_is_not_shared(param)
                     params_data.append(param.data.float() if args.bf16 else param.data)
@@ -67,24 +64,14 @@ def calc_params_l2_norm(model):
                 if is_not_shared and is_not_tp_duplicate:
                     params_data.append(param.data.float() if args.bf16 else param.data)
 
-    # Check the availability of apex
-    assert multi_tensor_applier is not None and amp_C is not None, \
-        "apex is not available, please install it from https://github.com/NVIDIA/apex"
-
-    # Calculate norm
-    dummy_overflow_buf = torch.tensor([0], dtype=torch.int, device='cuda')
-    norm, _ = multi_tensor_applier(
-        amp_C.multi_tensor_l2norm,
-        dummy_overflow_buf,
-        [params_data],
-        False # no per-parameter norm
-    )
+    device = params_data[0].device if params_data else torch.cuda.current_device()
+    norm = l2_norm(params_data, device)
     norm_2 = norm * norm
-    if mpu.get_expert_model_parallel_world_size() == 1:
+    if not expert_parallel:
         # Sum across all model-parallel GPUs(tensor + pipeline).
         torch.distributed.all_reduce(norm_2,
                                      op=torch.distributed.ReduceOp.SUM,
-                                     group=mpu.get_model_parallel_group())
+                                     group=group)
     else:
         # Sum across tensor, pipeline and expert model-parallel GPUs.
         torch.distributed.all_reduce(norm_2,
@@ -314,7 +301,6 @@ def get_batch_on_this_tp_rank(data_iterator):
        if item is not None:
            torch.distributed.broadcast(item, mpu.get_tensor_model_parallel_src_rank(), group=mpu.get_tensor_model_parallel_group())
 
-    local_micro_batch_size = args.micro_batch_size // mpu.get_data_parallel_world_size()
 
     if mpu.get_tensor_model_parallel_rank() == 0:
 
@@ -344,6 +330,9 @@ def get_batch_on_this_tp_rank(data_iterator):
 
     else:
 
+        local_micro_batch_size = getattr(args, 'cur_micro_batch_size', None)
+        if local_micro_batch_size is None:
+            local_micro_batch_size = args.micro_batch_size // mpu.get_data_parallel_world_size()
         tokens=torch.empty((local_micro_batch_size,args.seq_length), dtype = torch.int64 , device = torch.cuda.current_device())
         labels=torch.empty((local_micro_batch_size,args.seq_length), dtype = torch.int64 , device = torch.cuda.current_device())
         loss_mask=torch.empty((local_micro_batch_size,args.seq_length), dtype = torch.float32 , device = torch.cuda.current_device())

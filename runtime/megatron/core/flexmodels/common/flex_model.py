@@ -11,9 +11,6 @@ import numpy as np
 import os
 from megatron.core import mpu
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.pipeline_parallel.schedules import (
-    reset_checkpointed_activations_memory_buffer,
-)
 from megatron.core.tensor_parallel.random import checkpoint
 
 NUM_BATCHES = 0
@@ -524,7 +521,8 @@ class FlexPipeModel(MegatronModule):
 
         for index in range(self.num_ops):
             op = self.ops[index]
-            print(f'rank {torch.distributed.get_rank()} op {op.op_name} index {index}')
+            if DEBUG_OUTPUT:
+                print(f'rank {torch.distributed.get_rank()} op {op.op_name} index {index}')
             if self.config.timers:
                 self.config.timers(f"{op.op_name}-forward-outside", log_level=1).start()
             hidden_states = op(
